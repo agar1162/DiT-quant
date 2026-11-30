@@ -18,9 +18,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from src.data import load_data, make_loader
-from src.models import load_dit, load_text_encoder, load_vae
-from src.wam import FastWAM
+from data import load_data, make_loader                  # sibling files in src/ (run: python src/train.py)
+from models import load_dit, load_text_encoder, load_vae
+from wam import FastWAM
 
 CAMS = ("observation.images.image", "observation.images.wrist_image")
 TEXT_LEN = 512                                   # Wan's T5 context length
