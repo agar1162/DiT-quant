@@ -29,7 +29,7 @@ export DIT_PHASES="${DIT_PHASES:-$DIT_RUNS/dit_spatial/ptq/atlas_v1_awq_tile_sta
 
 # Fine-tuning + eval recipe. DIT_RECIPE=loren (default): matched to atlas-ft (Loren Hung's SmolVLA flow,
 # finetune/train_spatial30k_fp32m.sh + finetune/spatial30k_eval.sh), adapted to the DiT. DIT_RECIPE=original: the
-# first DiT run (Fast-WAM's no-noops LIBERO-Spatial copy, no warmup), kept to reproduce docs/results.md.
+# first DiT run (an earlier LIBERO-Spatial copy at 512x512, no warmup), kept only to reproduce docs/results.md.
 export DIT_RECIPE="${DIT_RECIPE:-loren}"
 case "$DIT_RECIPE" in
   loren)

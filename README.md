@@ -46,8 +46,8 @@ compared on the same data, schedule and evaluation:
 | eval | 50 eps/task, LIBERO initial states, 400 steps, 30 settle steps, env seed 42, binarized gripper | same |
 | actions per policy call | 24 | 16 (the DiT checkpoint's `n_action_steps`; `DIT_EVAL_ACTIONS`) |
 
-`DIT_RECIPE=original` reproduces the first DiT run in `docs/results.md` (Fast-WAM's no-noops LIBERO-Spatial copy,
-429 demos, no warmup). The gripper convention of a checkpoint (0/1 or -1/+1) is detected from its saved action
+`DIT_RECIPE=original` reproduces the first DiT run in `docs/results.md` (an earlier LIBERO-Spatial copy at 512²,
+429 demos, no warmup); new runs use `lerobot/libero`. The gripper convention of a checkpoint (0/1 or -1/+1) is detected from its saved action
 statistics. All from the repo root; long runs open a tmux session; `. dit/config.sh` gives every path and recipe.
 
 **1. Data** (once)

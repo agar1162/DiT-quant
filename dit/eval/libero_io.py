@@ -1,9 +1,10 @@
 """LIBERO observation / action conversion for dit/eval/eval_libero.py.
 
-Copied from Fast-WAM's official LIBERO eval (FastWAM/experiments/libero/libero_utils.py) so results are comparable:
+The standard LIBERO evaluation settings (the same as atlas-ft's spatial30k_eval.sh):
   - both cameras rotated 180 deg (the training-data convention), center-cropped and resized
   - state = eef position (3) + eef axis-angle (3) + gripper joint positions (2)
-  - gripper: dataset uses 0=close/1=open -> map to [-1, 1], flip sign, binarise
+  - gripper: the env's -1 = open / +1 = close (lerobot/libero), passed through and binarised; checkpoints trained on
+    0 = close / 1 = open are mapped first (to_env_actions, detect_gripper)
 """
 import math
 
@@ -11,15 +12,15 @@ import numpy as np
 from PIL import Image
 
 RENDER_RES = 256                      # resolution LIBERO training data was rendered at
-NUM_STEPS_WAIT = 30                   # no-op steps so objects settle (Fast-WAM default)
-ENV_SEED = 42                         # Fast-WAM's default seed
+NUM_STEPS_WAIT = 30                   # no-op steps so objects settle
+ENV_SEED = 42                         # env seed for every episode
 MAX_STEPS = {"libero_spatial": 400, "libero_object": 400, "libero_goal": 400,
              "libero_10": 700, "libero_90": 700}
 DUMMY_ACTION = [0, 0, 0, 0, 0, 0, -1]
 
 
 def quat2axisangle(quat):
-    """robosuite's conversion (copied, as in Fast-WAM's libero_utils)."""
+    """robosuite's quaternion -> axis-angle conversion."""
     quat = np.array(quat, dtype=np.float64)
     quat[3] = np.clip(quat[3], -1.0, 1.0)
     den = np.sqrt(1.0 - quat[3] * quat[3])
