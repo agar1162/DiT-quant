@@ -11,7 +11,7 @@ Results: [`docs/results.md`](docs/results.md).
 ## Setup
 
 ```bash
-git clone --recurse-submodules https://github.com/agar1162/dit-quant.git DiT-quant && cd DiT-quant
+git clone --recurse-submodules https://github.com/agar1162/DiT-quant.git DiT-quant && cd DiT-quant
 cp .env.local.example .env.local      # DIT_ENV (conda env), HF_HOME, ATLASCC_ACTIVATE; optional data paths
 ./setup.sh BASE_CONDA_ENV             # submodules + patches/, the env, LIBERO config, fpEX model, base checkpoint
 ```
