@@ -42,11 +42,21 @@ LIBERO_CONFIG_PATH = _p("LIBERO_CONFIG_PATH", REPO_ROOT / ".libero")
 ATLASCC_PREFIX = _p("ATLASCC_PREFIX", Path(os.environ.get("ATLASCC_ACTIVATE") or "/nonexistent/activate").parent / ".atlascc")
 
 DIT_RUNS = _p("DIT_RUNS", REPO_ROOT / "runs")
-DATASET = os.environ.get("DIT_DATASET", "local/libero_spatial_pad32")
-FINAL = _p("DIT_FINAL", DIT_RUNS / "dit_spatial/train/final_bf16")
+RECIPE = os.environ.get("DIT_RECIPE", "loren")        # loren (atlas-ft-matched, default) | original (see config.sh)
+if RECIPE == "loren":
+    DATASET = os.environ.get("DIT_DATASET", "local/libero_lerobot_pad32")
+    RENAME = ('{"observation.images.image": "observation.images.agentview", '
+              '"observation.images.image2": "observation.images.wrist"}')
+    TRAIN_DIR = _p("DIT_TRAIN_DIR", DIT_RUNS / "dit_spatial_lerobot/train")
+elif RECIPE == "original":
+    DATASET = os.environ.get("DIT_DATASET", "local/libero_spatial_pad32")
+    RENAME = ('{"observation.images.image": "observation.images.agentview", '
+              '"observation.images.wrist_image": "observation.images.wrist"}')
+    TRAIN_DIR = _p("DIT_TRAIN_DIR", DIT_RUNS / "dit_spatial/train")
+else:
+    raise ValueError(f"DIT_RECIPE must be loren or original, not {RECIPE!r}")
+FINAL = _p("DIT_FINAL", TRAIN_DIR / "final_bf16")
 PHASES = _p("DIT_PHASES", DIT_RUNS / "dit_spatial/ptq/atlas_v1_awq_tile_static_keepconv")
-RENAME = ('{"observation.images.image": "observation.images.agentview", '
-          '"observation.images.wrist_image": "observation.images.wrist"}')
 PHASE_NAMES = ("encode_vision", "encode_text", "modulate", "step")
 
 

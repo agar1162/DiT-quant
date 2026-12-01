@@ -20,7 +20,7 @@ config.setup_paths(atlas=True)
 import algos  # noqa: E402
 import eval_policy as ep  # noqa: E402
 
-RENAME = '{"observation.images.image": "observation.images.agentview", "observation.images.wrist_image": "observation.images.wrist"}'
+RENAME = config.RENAME
 
 
 def main():
@@ -31,7 +31,7 @@ def main():
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     args = ep.build_parser().parse_args(
-        ["--policy", a.policy, "--dataset", "local/libero_spatial_pad32", "--rename-map", RENAME, "--seed", "0",
+        ["--policy", a.policy, "--dataset", config.DATASET, "--rename-map", RENAME, "--seed", "0",
          "--n-frames", str(a.n_frames), "--modes", "ref_conv", "--algo", "gptq_awq:method=awq,folds=dit",
          "--device", "cuda", "--dtype", a.dtype, "--out", "/dev/null"])
     dtype = ep.torch_dtype(args.dtype)

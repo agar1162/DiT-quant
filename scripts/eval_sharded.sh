@@ -22,7 +22,7 @@ S=$OUT/run_shards.sh
   [ -n "${WAIT_FOR:-}" ] && echo "until [ -e '$WAIT_FOR' ]; do sleep 60; done"
   for ((i=0; i<SHARDS; i++)); do
     T=$(python3 -c "print(' '.join(str(t) for t in range(10) if t % $SHARDS == $i))")
-    echo "CUDA_VISIBLE_DEVICES=$GPU HF_HOME=$HF_HOME MUJOCO_GL=egl FX_EXECUTOR_ROOT=$FX_EXECUTOR_ROOT $DIT_PY dit/eval/eval_libero.py $MODEL_ARGS ${EXTRA_ARGS:-} --episode-seed ${EPISODE_SEED:-0} --suite libero_spatial --tasks $T --trials $TRIALS --videos-per-task 2 --out $OUT/shard$i 2>&1 | grep --line-buffered -v -i -E 'warn|UNEXPECTED' > $OUT/shard$i.out &"
+    echo "OMP_NUM_THREADS=${THREADS:-2} MKL_NUM_THREADS=${THREADS:-2} CUDA_VISIBLE_DEVICES=$GPU HF_HOME=$HF_HOME MUJOCO_GL=egl FX_EXECUTOR_ROOT=$FX_EXECUTOR_ROOT $DIT_PY dit/eval/eval_libero.py $MODEL_ARGS $( echo "${EXTRA_ARGS:-}" | grep -q -- --n-action-steps || echo "--n-action-steps $DIT_EVAL_ACTIONS" ) ${EXTRA_ARGS:-} --episode-seed ${EPISODE_SEED:-0} --suite libero_spatial --tasks $T --trials $TRIALS --videos-per-task 2 --out $OUT/shard$i 2>&1 | grep --line-buffered -v -i -E 'warn|UNEXPECTED' > $OUT/shard$i.out &"
   done
   echo "wait"
   echo "python3 $ROOT/dit/eval/merge_eval_shards.py $OUT"

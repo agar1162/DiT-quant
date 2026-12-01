@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from dit import config
-from dit.eval.libero_io import center_crop_resize, obs_state, rotated_cameras, to_env_actions
+from dit.eval.libero_io import center_crop_resize, detect_gripper, obs_state, rotated_cameras, to_env_actions
 
 CAMERA_KEYS = ("observation.images.agentview", "observation.images.wrist")
 
@@ -64,7 +64,7 @@ class ChipActions:
         lm = P / "phases_v2" / "modulate"
         self.dit = ChipDiT(lm / "loop_manifest.json", config.phase_dirs(P), lm / "host_time_embedding.npy",
                            policy=host_policy, device="cuda", cuda_graph=True)
-        self.n_action_steps = policy.config.n_action_steps
+        self.cfg = policy.config
         self.stats = {"chunks": 0, "seconds": 0.0, "chip_phases": self.dit.chip_phases, "ptq_dir": str(P)}
         policy._generate_actions = self
 
@@ -79,7 +79,7 @@ class ChipActions:
         self.stats["chunks"] += 1
         self.stats["seconds"] += time.time() - t0
         start = n_obs - 1
-        return x[:, start:start + self.n_action_steps].float().to(batch[OBS_STATE].device)
+        return x[:, start:start + self.cfg.n_action_steps].float().to(batch[OBS_STATE].device)
 
 
 class DiTPolicy:
@@ -105,6 +105,8 @@ class DiTPolicy:
         if missing:
             raise ValueError(f"checkpoint has no camera {missing}; it has {list(cfg.image_features)}")
         self.device, self.size, self.bf16 = device, img_size, bf16
+        self.ckpt_path = ckpt_path
+        self.gripper = detect_gripper(ckpt_path)        # eval_libero.py --gripper overrides
 
     def reset(self):
         self.policy.reset()
@@ -123,4 +125,4 @@ class DiTPolicy:
             action = self.policy.select_action(batch)
         action = self.post(action)
         frames = (center_crop_resize(agent, self.size, self.size), center_crop_resize(wrist, self.size, self.size))
-        return to_env_actions(action.float().cpu().numpy().reshape(1, -1)), frames
+        return to_env_actions(action.float().cpu().numpy().reshape(1, -1), self.gripper), frames

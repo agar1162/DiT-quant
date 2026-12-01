@@ -36,7 +36,7 @@ def img128(x):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--dataset", default="local/libero_spatial_pad32")
+    ap.add_argument("--dataset", default="local/libero_spatial_pad32")   # the original recipe's dataset
     a = ap.parse_args()
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from libero.libero import benchmark, get_libero_path

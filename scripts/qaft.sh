@@ -6,6 +6,8 @@
 #   MODE=qaft|control scripts/qaft.sh [GPU] [EVAL_GPU]
 #   control: the same steps without FP8 (the 30k model's own BF16-autocast recipe), evaluated in BF16
 #   env: STEPS (1000) LR (1e-5) WARMUP (50) BATCH (64) EPISODE_SEED (0)
+#        TAG (dit30k) INIT (FP32 start checkpoint) CAL (QAFT-recipe calibration export of INIT) RUN_SUFFIX ('')
+#        QAFT_REPO: a qaft checkout (scripts/train_qaft.py) or atlas-ft (quantize/train_qaft.py, PR #15 + qaft-dit)
 set -e
 . "$(dirname "${BASH_SOURCE[0]}")/../dit/config.sh"
 ROOT=$REPO_ROOT; QAFT=$QAFT_REPO
@@ -13,15 +15,17 @@ cd "$ROOT"
 MODE=${MODE:-qaft}; GPU=${1:-0}; EVAL_GPU=${2:-$GPU}
 STEPS=${STEPS:-1000}; LR=${LR:-1e-5}; WARMUP=${WARMUP:-50}; BATCH=${BATCH:-64}
 ENV=$DIT_ENV
-CAL=$DIT_RUNS/dit30k/qaft/calib_export
-INIT=$DIT_RUNS/dit_spatial/train/checkpoints/030000/pretrained_model
-RUN=${MODE}_lr${LR}_s${STEPS}
-OUT=$DIT_RUNS/dit30k/qaft/$RUN
-SESSION=dit30k_$MODE
-EVAL=$DIT_EVALS/dit30k_${MODE}_seed${EPISODE_SEED:-0}_50trials
+TAG=${TAG:-dit30k}
+CAL=${CAL:-$DIT_RUNS/dit30k/qaft/calib_export}
+INIT=${INIT:-$DIT_RUNS/dit_spatial/train/checkpoints/030000/pretrained_model}
+RUN=${MODE}_lr${LR}_s${STEPS}${RUN_SUFFIX:-}
+OUT=$DIT_RUNS/$TAG/qaft/$RUN
+SESSION=${TAG}_${MODE}${RUN_SUFFIX:-}
+EVAL=$DIT_EVALS/${TAG}_${MODE}${RUN_SUFFIX:-}_seed${EPISODE_SEED:-0}_50trials
+TRAIN_QAFT=scripts/train_qaft.py; [ -e "$QAFT/quantize/train_qaft.py" ] && TRAIN_QAFT=quantize/train_qaft.py
 tmux has-session -t "=$SESSION" 2>/dev/null && { echo "tmux session $SESSION exists"; exit 1; }
 [ -e "$OUT" ] && { echo "$OUT exists"; exit 1; }
-EPISODES=$($ENV/bin/python -c "import json;print(json.load(open('$DIT_SPLIT'))['train_episodes'])" | tr -d ' ')
+EPISODES=$(dit_train_episodes)                    # the recipe's training episodes (DIT_RECIPE in dit/config.sh)
 COMMON="HF_HOME=$HF_HOME ARMSIM_ATLAS_TORCHAO_SRC=$ATLAS_TORCHAO/src"
 # control: the 30k model's own training recipe continued (dit/finetune/train_bf16.py: float32 masters + BF16 autocast,
 # exactly how the BF16 baseline was trained), same steps / LR / warmup / data / seed, no FP8. qaft's --qaft.no_quant
@@ -29,14 +33,14 @@ COMMON="HF_HOME=$HF_HOME ARMSIM_ATLAS_TORCHAO_SRC=$ATLAS_TORCHAO/src"
 if [ "$MODE" = control ]; then
   ENTRY="cd $ROOT && CUDA_VISIBLE_DEVICES=$GPU HF_HOME=$HF_HOME $ENV/bin/python dit/finetune/train_bf16.py --policy.use_amp=true --accelerator.mixed_precision=bf16"
 else
-  ENTRY="cd $QAFT && CUDA_VISIBLE_DEVICES=$GPU $COMMON $ENV/bin/python scripts/train_qaft.py --qaft.calib_export=$CAL"
+  ENTRY="cd $QAFT && CUDA_VISIBLE_DEVICES=$GPU $COMMON $ENV/bin/python $TRAIN_QAFT --qaft.calib_export=$CAL"
 fi
 TRAIN="$ENTRY \
   --policy.path=$INIT --policy.push_to_hub=false --policy.device=cuda \
   --policy.optimizer_lr=$LR --policy.scheduler_warmup_steps=$WARMUP \
-  --dataset.repo_id=local/libero_spatial_pad32 --dataset.episodes='$EPISODES' \
-  --rename_map='{\"observation.images.image\": \"observation.images.agentview\", \"observation.images.wrist_image\": \"observation.images.wrist\"}' \
-  --batch_size=$BATCH --steps=$STEPS --save_freq=250 --log_freq=25 --num_workers=8 --seed=1000 \
+  --dataset.repo_id=$DIT_DATASET --dataset.episodes='$EPISODES' --dataset.video_backend=pyav \
+  --rename_map='$(echo "$DIT_RENAME" | sed 's/"/\\"/g')' \
+  --batch_size=$BATCH --steps=$STEPS --save_freq=${SAVE:-250} --log_freq=25 --num_workers=8 --seed=1000 \
   --env_eval_freq=0 --trackio.enable=false --job_name=$RUN --output_dir=$OUT"
 if [ "$MODE" = qaft ]; then
   POST="cd $QAFT && CUDA_VISIBLE_DEVICES=$GPU $COMMON $ENV/bin/python -m qaft.export \

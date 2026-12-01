@@ -56,9 +56,14 @@ for ph in $PHASES; do
     *) echo "graph matches the compiled $ph ($GATE): reusing its plan" ;;
   esac
   echo "$GATE" > "$D/plan_reuse_gate.txt"
+  # the compiled plan's target rules name its host-math build by absolute path; atlascc refuses any path through a
+  # symlink, so give the checker a copy with that path resolved (realpath) in case the plan's folder was moved / linked
+  OD_REAL=$(realpath "$OD"); OD_WRITTEN=$(python3 -c "import json,sys,re;t=open(sys.argv[1]).read();m=re.search(r'\"(/[^\"]*)/host-math/',t);print(m.group(1) if m else '')" "$OD/target-rules.json")
+  if [ -n "$OD_WRITTEN" ] && [ "$OD_WRITTEN" != "$OD_REAL" ]; then sed "s#$OD_WRITTEN/#$OD_REAL/#g" "$OD/target-rules.json" > "$D/target-rules.reuse.json"
+  else cp "$OD/target-rules.json" "$D/target-rules.reuse.json"; fi
   if [ ! -e "$R/values.npz" ]; then
     DICT=""; [ "$ph" = encode_text ] && DICT="--dictate aten.mul.Tensor"
-    ATL "FX_EXECUTOR_ROOT=$FX_EXECUTOR_ROOT python3 -B $REPO_ROOT/dit/numerics/ref_dump.py $D $R --selection-only $OD/target-rules.json --app $OD/compiled/application $DICT" \
+    ATL "FX_EXECUTOR_ROOT=$FX_EXECUTOR_ROOT python3 -B $REPO_ROOT/dit/numerics/ref_dump.py $D $R --selection-only $D/target-rules.reuse.json --app $OD_REAL/compiled/application $DICT" \
       > "$NEW/chipexact_${ph}_ref.log" 2>&1
     grep -E '"status"|"completed"|reason' "$NEW/chipexact_${ph}_ref.log" | head -3
   fi

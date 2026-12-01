@@ -55,10 +55,26 @@ def obs_state(obs):
                            obs["robot0_gripper_qpos"]]).astype(np.float32)
 
 
-def to_env_actions(actions):
-    """Model actions (robot units, gripper 0=close/1=open) -> LIBERO env actions."""
+def to_env_actions(actions, gripper="zero_one"):
+    """Model actions -> LIBERO env actions, gripper binarised.
+    gripper="zero_one": trained on 0 = close / 1 = open (the no-noops LIBERO-Spatial copy) -> mapped and flipped.
+    gripper="env": trained on the env's own -1 = open / +1 = close (lerobot/libero) -> only binarised."""
     a = actions.copy()
-    a[..., -1] = a[..., -1] * 2 - 1          # [0, 1] -> [-1, 1]
-    a[..., -1] = -a[..., -1]                 # dataset convention -> env convention (-1 open, +1 close)
+    if gripper == "zero_one":
+        a[..., -1] = a[..., -1] * 2 - 1      # [0, 1] -> [-1, 1]
+        a[..., -1] = -a[..., -1]             # dataset convention -> env convention (-1 open, +1 close)
+    elif gripper != "env":
+        raise ValueError(f"unknown gripper convention {gripper!r}")
     a[..., -1] = np.sign(a[..., -1])         # binarise
     return a
+
+
+def detect_gripper(ckpt_dir):
+    """The gripper convention a checkpoint was trained on, from its saved action statistics (the unnormalizer of its
+    postprocessor): minimum < -0.5 -> "env" (-1 / +1, lerobot/libero), else "zero_one" (0 / 1, the no-noops copy)."""
+    from pathlib import Path
+    from safetensors.torch import load_file
+    f = Path(ckpt_dir) / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
+    if not f.is_file():
+        raise FileNotFoundError(f"no action statistics to detect the gripper convention: {f} (pass --gripper)")
+    return "env" if float(load_file(str(f))["action.min"][-1]) < -0.5 else "zero_one"
