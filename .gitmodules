@@ -1,0 +1,12 @@
+[submodule "third_party/atlas-torchao"]
+	path = third_party/atlas-torchao
+	url = git@github.com:ucb-ee290c/atlas-torchao.git
+[submodule "third_party/qaft"]
+	path = third_party/qaft
+	url = git@github.com:lorenshung/qaft.git
+[submodule "third_party/smolVLA-quant"]
+	path = third_party/smolVLA-quant
+	url = https://github.com/lorenshung/smolVLA-quant.git
+[submodule "third_party/LIBERO"]
+	path = third_party/LIBERO
+	url = https://github.com/Lifelong-Robot-Learning/LIBERO.git

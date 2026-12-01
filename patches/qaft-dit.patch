@@ -1,0 +1,306 @@
+diff --git a/qaft/dtype.py b/qaft/dtype.py
+index 211ce26..1857577 100644
+--- a/qaft/dtype.py
++++ b/qaft/dtype.py
+@@ -24,7 +24,7 @@ import types
+ import torch
+ from torch.nn.utils.stateless import _reparametrize_module
+ 
+-# eval_policy.load_policy keeps these SmolVLA modules in float32 (after a round trip through BF16)
++# eval_policy.load_policy keeps these SmolVLA modules in float32 (after a round trip through BF16); none for the DiT
+ FLOAT32_MODULES = ("action_in_proj", "action_out_proj", "action_time_mlp_in", "action_time_mlp_out")
+ 
+ 
+@@ -40,9 +40,23 @@ def _eval_cast(name: str, t: torch.Tensor) -> torch.Tensor:
+     return b.float() if _keeps_fp32(name) else b
+ 
+ 
++def _is_dit(policy) -> bool:
++    """LeRobot's Multi-Task DiT (policy type `multi_task_dit`)."""
++    return getattr(type(policy), "name", None) == "multi_task_dit"
++
++
++def _eval_cast_for(policy):
++    """The per-tensor evaluation cast of `policy`'s loader. SmolVLA: BF16 with FLOAT32_MODULES round-tripped to
++    float32. Multi-Task DiT: eval_policy.load_policy keeps no DiT module in float32, so every floating tensor is BF16."""
++    if _is_dit(policy):
++        return lambda name, t: t.to(torch.bfloat16) if t.is_floating_point() else t
++    return _eval_cast
++
++
+ def eval_dtype_tensors(policy) -> dict:
+-    out = {n: _eval_cast(n, p) for n, p in policy.named_parameters()}
+-    out.update({n: _eval_cast(n, b) for n, b in policy.named_buffers() if b.is_floating_point()})
++    cast = _eval_cast_for(policy)
++    out = {n: cast(n, p) for n, p in policy.named_parameters()}
++    out.update({n: cast(n, b) for n, b in policy.named_buffers() if b.is_floating_point()})
+     return out
+ 
+ 
+@@ -66,9 +80,45 @@ def use_eval_dtype_forward(policy) -> None:
+         return
+     orig = type(policy).forward
+ 
++    dit = _is_dit(policy)
++
+     def forward(self, batch, *args, **kwargs):
++        # Multi-Task DiT: the LIBERO evaluation's processor keeps observations float32 (device_processor
++        # float_dtype null), so they are not cast here either
+         with eval_dtype_view(self):
+-            return orig(self, _cast_obs(batch), *args, **kwargs)
++            return orig(self, batch if dit else _cast_obs(batch), *args, **kwargs)
+ 
+     policy.forward = types.MethodType(forward, policy)
+     policy._qaft_eval_dtype = True
++    if _is_dit(policy):
++        _dit_eval_hooks(policy)
++
++
++def _dit_eval_hooks(policy) -> None:
++    """The Multi-Task DiT's evaluation-time dtypes that a parameter view alone does not reproduce:
++    * eval_policy.load_policy rounds SinusoidalPosEmb's float32 timestep embedding to the policy dtype (BF16) with a
++      forward hook (eval_policy.py, "Multi-Task DiT builds its timestep embedding in float32"); the same hook here.
++    * At evaluation the sampler draws the noisy action sample in the model's dtype (DiffusionObjective.
++      conditional_sample: dtype = the noise predictor's parameter dtype, BF16), while lerobot-train's loss adds
++      float32 noise to float32 actions. The noise predictor's sample input is cast to BF16, as the sampler's already
++      is. Its conditioning vector stays float32, as at evaluation (the float32 state promotes the encoder's concat).
++    Both casts are differentiable; the loss target stays float32."""
++    for m in policy.modules():
++        if type(m).__name__ == "SinusoidalPosEmb":
++            m.register_forward_hook(lambda mod, inp, out: out.to(torch.bfloat16))
++
++    def cast_x(mod, args, kwargs):
++        if args and torch.is_tensor(args[0]) and args[0].is_floating_point():
++            args = (args[0].to(torch.bfloat16),) + tuple(args[1:])
++        return args, kwargs
++
++    policy.noise_predictor.register_forward_pre_hook(cast_x, with_kwargs=True)
++
++    def widen_out(mod, args, out):
++        # training only: the loss compares the BF16 prediction with the float32 target, and mse_loss's backward
++        # needs one dtype; widening BF16 to float32 is exact. Sampling (no grad) keeps the evaluation's BF16 output.
++        if torch.is_grad_enabled() and torch.is_tensor(out) and out.dtype == torch.bfloat16:
++            return out.float()
++        return out
++
++    policy.noise_predictor.register_forward_hook(widen_out)
+diff --git a/qaft/export.py b/qaft/export.py
+index c3bf5c1..68949cc 100644
+--- a/qaft/export.py
++++ b/qaft/export.py
+@@ -23,31 +23,49 @@ from qaft import use_torchao
+ from qaft.recipe import SPEC, pinned_stack, static_exponents
+ 
+ 
+-def export_checkpoint(checkpoint, calib_export, export_dir, device="cuda:0", extra_provenance=None) -> dict:
++def export_checkpoint(checkpoint, calib_export, export_dir, device="cuda:0", extra_provenance=None,
++                      on_export=False) -> dict:
++    """on_export: calib_export is an AWQ+GPTQ export and the checkpoint was QAFT-trained on top of it
++    (qaft.recipe.pinned_export_stack): its weight exponents are pinned too, and checked after the export."""
+     use_torchao()
+     import algos
+     import eval_policy
+     import exporter.quant_export as quant_export
+ 
+     calib_export = Path(calib_export)
+-    stack = pinned_stack(calib_export / "policy.json")
++    if on_export:
++        from qaft.recipe import pinned_export_stack
++        stack = pinned_export_stack(calib_export)
++    else:
++        stack = pinned_stack(calib_export / "policy.json")
++    spec = getattr(stack, "spec", SPEC)
+     policy, _cfg = eval_policy.load_policy(str(checkpoint), device, torch.bfloat16)
+     rep = algos.quantize(policy, "ref_conv", algo=stack)
+     calib_manifest = json.loads((calib_export / "manifest.json").read_text())
+     man = quant_export.export(
+-        policy, str(export_dir), mode="ref_conv", report=rep, algo=stack, algo_spec=SPEC, options={},
++        policy, str(export_dir), mode="ref_conv", report=rep, algo=stack, algo_spec=spec, options={},
+         skip=[], device=device,
+         model_record={"kind": "lerobot_policy", "cli": "qaft/export.py", "id": str(checkpoint), "dtype": "bfloat16",
+                       "checkpoint": quant_export.checkpoint_record(str(checkpoint))},
+         calib_record={"source": "pinned", "from_export": str(calib_export),
+                       "calibration_of_that_export": calib_manifest.get("calibration")},
+         normalization=calib_manifest.get("normalization"),
+-        extra_provenance={"qaft": {"calib_export": str(calib_export), "spec": SPEC, **(extra_provenance or {})}})
++        extra_provenance={**{k: calib_manifest["provenance"][k] for k in ("lerobot_dataset", "n_test_episodes", "eval_seed")
++                             if k in calib_manifest.get("provenance", {})},   # what atlas-torchao's loaders read
++                          "qaft": {"calib_export": str(calib_export), "spec": spec, "on_export": bool(on_export),
++                                   **(extra_provenance or {})}})
+     pinned = static_exponents(calib_export / "policy.json")
+     got = static_exponents(Path(export_dir) / "policy.json")
+     if got != pinned:
+         diff = sorted(k for k in set(got) | set(pinned) if got.get(k) != pinned.get(k))
+         raise RuntimeError(f"export: static exponents differ from the pinned ones at {diff[:8]}")
++    if on_export:
++        import torch as _t
++        from qaft.recipe import export_weight_exponents
++        want, have = export_weight_exponents(calib_export), export_weight_exponents(export_dir)
++        bad = sorted(k for k in want if k not in have or not _t.equal(want[k], have[k]))
++        if bad or set(have) != set(want):
++            raise RuntimeError(f"export: weight exponents differ from the pinned AWQ+GPTQ ones at {bad[:8]}")
+     return man
+ 
+ 
+@@ -57,8 +75,10 @@ def main():
+     ap.add_argument("--calib-export", required=True, help="the calibration export whose static exponents are pinned")
+     ap.add_argument("--export-dir", required=True)
+     ap.add_argument("--device", default="cuda:0")
++    ap.add_argument("--on-export", action="store_true",
++                    help="--calib-export is an AWQ+GPTQ export the checkpoint was QAFT-trained on top of")
+     a = ap.parse_args()
+-    man = export_checkpoint(a.checkpoint, a.calib_export, a.export_dir, a.device)
++    man = export_checkpoint(a.checkpoint, a.calib_export, a.export_dir, a.device, on_export=a.on_export)
+     print(json.dumps({"export_dir": a.export_dir, "files": man["files"]}, indent=1))
+ 
+ 
+diff --git a/qaft/recipe.py b/qaft/recipe.py
+index 054a16b..3b08c11 100644
+--- a/qaft/recipe.py
++++ b/qaft/recipe.py
+@@ -42,12 +42,20 @@ def static_exponents(policy_json) -> dict:
+     return out
+ 
+ 
+-def check_spec(policy_json) -> None:
+-    """The calibration export must have been made with exactly SPEC."""
++# DiT port: SPEC plus the structural BF16 exception of the input convolution (the CLIP patch embedding, which the
++# chip compiler places on the host), so the QAFT model stays deployable through atlascc. Weights, activations and
++# attention follow SPEC exactly; the one convolution stays BF16 in training, calibration and export alike.
++SPEC_KEEP_CONV = SPEC + "+keep_bf16:rule=input_conv"
++SPECS = (SPEC, SPEC_KEEP_CONV)
++
++
++def check_spec(policy_json) -> str:
++    """The calibration export must have been made with exactly one of SPECS; returns which."""
+     manifest = json.loads((Path(policy_json).parent / "manifest.json").read_text())
+     spec = (manifest.get("recipe") or {}).get("algo")
+-    if spec != SPEC:
+-        raise ValueError(f"{policy_json}: calibration export recipe {spec!r}, expected {SPEC!r}")
++    if spec not in SPECS:
++        raise ValueError(f"{policy_json}: calibration export recipe {spec!r}, expected one of {SPECS!r}")
++    return spec
+ 
+ 
+ def pinned_stack(policy_json):
+@@ -55,8 +63,8 @@ def pinned_stack(policy_json):
+     use_torchao()
+     import algos
+ 
+-    check_spec(policy_json)
+-    stack = algos.make(SPEC)
++    spec = check_spec(policy_json)
++    stack = algos.make(spec)
+     sc = next(m for m in stack.members if m.name == "static_calib")
+     if sc.per_step:
+         raise ValueError("QAFT pins one exponent per layer; static_calib per_step is not supported")
+@@ -65,6 +73,7 @@ def pinned_stack(policy_json):
+     sc.needs_calibration = False              # instance attribute: algos.quantize skips calibrate()
+     stack.needs_calibration = False
+     sc.calibration = {"source": "pinned", "from_export": str(Path(policy_json).parent), "layers": len(sc.exps)}
++    stack.spec = spec
+     return stack
+ 
+ 
+@@ -79,3 +88,71 @@ def chip_rules(enabled: bool = False):
+     if enabled:
+         raise NotImplementedError("chip_rules: no compiler-imposed rules are needed for atlascc (see docstring)")
+     return None
++
++
++# ---------------------------------------------------------------- QAFT on top of an AWQ+GPTQ export (DiT port)
++def export_spec_without_gptq(export_dir) -> str:
++    """The export's expanded recipe minus its gptq_awq member: what re-quantizes trained weights at the pinned grids.
++    E.g. gptq_awq:...+granularity:w=panel,...+static_calib+keep_bf16:rule=input_conv -> granularity:...+keep_bf16:..."""
++    manifest = json.loads((Path(export_dir) / "manifest.json").read_text())
++    stack = manifest["recipe"]["stack"]
++    if not stack or stack[0]["name"] != "gptq_awq":
++        raise ValueError(f"{export_dir}: recipe {manifest['recipe'].get('algo')!r} does not start with gptq_awq")
++    rest = manifest["recipe"]["expanded"].split("+", 1)[1]
++    if "static_calib" not in rest or not rest.startswith("granularity:"):
++        raise ValueError(f"{export_dir}: unexpected recipe after gptq_awq: {rest!r}")
++    return rest
++
++
++def export_weight_exponents(export_dir) -> dict:
++    """{site: int32 exponent tensor [out, 1]} of every quantized Linear site of an export (GPTQ's pinned grids)."""
++    from safetensors.torch import load_file
++
++    policy = json.loads((Path(export_dir) / "policy.json").read_text())
++    tensors = load_file(str(Path(export_dir) / "model.safetensors"))
++    out = {}
++    for name, site in policy["sites"].items():
++        if site.get("kind") == "linear" and site.get("status") == "quantized" and "weight" in site:
++            out[name] = tensors[site["weight"]["scale_exp"]]
++    return out
++
++
++def pinned_export_stack(export_dir):
++    """atlas-torchao Stack that re-quantizes a model exactly on an AWQ+GPTQ export's grids, without GPTQ: the
++    export's recipe minus gptq_awq, static_calib's activation exponents pinned from the export, and every Linear's
++    weight exponents pinned to the export's (GPTQ chooses its own panel exponents, which round to nearest of the
++    dequantized weights need not pick). With the float weights set to the dequantized export codes
++    (scripts/dit/make_init_checkpoint.py), quantizing with this stack reproduces the export's codes bit for bit;
++    training then moves the codes by round to nearest at fixed exponents."""
++    use_torchao()
++    import torch
++    import algos
++    from algos.base import Scale
++
++    spec = export_spec_without_gptq(export_dir)
++    stack = algos.make(spec)
++    sc = next(m for m in stack.members if m.name == "static_calib")
++    if sc.per_step:
++        raise ValueError("QAFT pins one exponent per layer; static_calib per_step is not supported")
++    sc.exps = static_exponents(Path(export_dir) / "policy.json")
++    sc.step_exps = {}
++    sc.needs_calibration = False
++    stack.needs_calibration = False
++    sc.calibration = {"source": "pinned", "from_export": str(export_dir), "layers": len(sc.exps)}
++    wexp = export_weight_exponents(export_dir)
++    gran = next(m for m in stack.members if m.name == "granularity")
++    orig = stack.weight_scale
++
++    def weight_scale(name, w, kind):
++        if kind == "linear" and name in wexp:
++            e = wexp[name].to(w.device)
++            if e.shape[0] != w.shape[0]:
++                raise ValueError(f"{name}: pinned weight exponents {tuple(e.shape)} vs weight {tuple(w.shape)}")
++            gran._out[name] = w.shape[0]
++            return Scale(e, gran.panel_label(w.shape[0]), dynamic=False)
++        return orig(name, w, kind)
++
++    stack.weight_scale = weight_scale
++    stack.pinned_weight_sites = sorted(wexp)
++    stack.spec = spec
++    return stack
+diff --git a/scripts/train_qaft.py b/scripts/train_qaft.py
+index 1114a9b..7a8cd56 100644
+--- a/scripts/train_qaft.py
++++ b/scripts/train_qaft.py
+@@ -78,7 +78,8 @@ def main():
+     argv = sys.argv[1:]
+     argv, off = _pop_switch(argv, "--qaft.off")
+     argv, no_quant = _pop_switch(argv, "--qaft.no_quant")
+-    argv, calib = _pop_value(argv, "--qaft.calib_export", required=not off)
++    argv, on_export = _pop_value(argv, "--qaft.on_export")     # DiT port: QAFT on top of an AWQ+GPTQ export
++    argv, calib = _pop_value(argv, "--qaft.calib_export", required=not off and not on_export)
+     argv, log_path = _pop_value(argv, "--qaft.log")
+     _, out_dir = _pop_value(list(argv), "--output_dir")
+     log_path = Path(log_path) if log_path else (Path(out_dir) / "qaft.json" if out_dir else Path("qaft.json"))
+@@ -91,8 +92,13 @@ def main():
+     from qaft.numerics import apply_qaft, saturation_counts
+     from qaft.recipe import SPEC, pinned_stack
+ 
+-    stack = pinned_stack(Path(calib) / "policy.json") if mode == "qaft" else None
+-    log = {"mode": mode, "spec": SPEC if mode == "qaft" else None, "calib_export": calib, "argv": argv,
++    if mode == "qaft" and on_export:
++        from qaft.recipe import pinned_export_stack
++        stack = pinned_export_stack(on_export)        # the export's weight + activation grids, no GPTQ
++        calib = on_export
++    else:
++        stack = pinned_stack(Path(calib) / "policy.json") if mode == "qaft" else None
++    log = {"mode": mode, "spec": getattr(stack, "spec", SPEC) if mode == "qaft" else None, "calib_export": calib, "argv": argv,
+            "step_seconds": [], "grad_norm_first_step": None}
+     state = {"policy": None, "grad": defaultdict(float), "grad_count": defaultdict(int), "hooks": []}
+ 

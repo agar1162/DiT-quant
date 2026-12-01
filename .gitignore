@@ -1,4 +1,7 @@
-__pycache__
-.vscode
-runs
-evals
+__pycache__/
+.vscode/
+runs/
+evals/
+.libero/
+.env.local
+.cache/

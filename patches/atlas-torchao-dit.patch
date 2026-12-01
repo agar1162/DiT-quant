@@ -1,0 +1,222 @@
+diff --git a/src/algos/gptq_awq.py b/src/algos/gptq_awq.py
+index a23b579..e4190d5 100644
+--- a/src/algos/gptq_awq.py
++++ b/src/algos/gptq_awq.py
+@@ -76,6 +76,16 @@ NORM_GROUPS = {
+     "post_attention_layernorm": ("mlp.gate_proj", "mlp.up_proj"),
+     "pre_feedforward_layernorm": ("mlp.gate_proj", "mlp.up_proj"),
+ }
++# NEW (folds=dit, opt-in): CLIP encoder layers (HF CLIPEncoderLayer: LayerNorm with weight and bias)
++CLIP_NORM_GROUPS = {
++    "layer_norm1": ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
++    "layer_norm2": ("mlp.fc1",),
++}
++# NEW (folds=dit): Multi-Task DiT TransformerBlock (AdaLN-Zero): adaLN_modulation[-1] output chunks
++# (shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp); x_in = LN(x) * (1 + scale) + shift feeds
++# the consumer. Folding 1/s: shift rows W/s, b/s; scale rows W/s, b/s + 1/s - 1 (exact in real arithmetic).
++ADALN_GROUPS = {"msa": (0, 1, "attn.qkv_proj"), "mlp": (3, 4, "mlp.0")}
++FOLDS = ("llama", "dit")
+ SUBSAMPLE_TOKENS = 512        # NEW (awq_loss=cast): calibration tokens kept per fold group
+ FOLD_TOL = 2.0 ** -6          # NEW: relative tolerance of the fold self-check (BF16 gamma rounding)
+ 
+@@ -294,7 +304,7 @@ class GptqAwq(Algo):
+         if self.method not in METHODS:
+             raise ValueError(f"gptq_awq: method={self.method!r}; choose from {METHODS}")
+         unknown = set(params) - {"method", "actorder", "damp", "block", "grid", "hessians", "awq_loss", "calib", "target",
+-                                 "producer_aware", "dead_columns"}
++                                 "producer_aware", "dead_columns", "folds"}
+         if unknown:
+             raise ValueError(f"gptq_awq: unknown parameters {sorted(unknown)}")
+         self.actorder = bool(params.get("actorder", True))
+@@ -323,6 +333,11 @@ class GptqAwq(Algo):
+         self.dead_columns = str(params.get("dead_columns", "zero"))
+         if self.dead_columns not in DEAD_COLUMNS:
+             raise ValueError(f"gptq_awq: dead_columns={self.dead_columns!r}; choose from {DEAD_COLUMNS}")
++        # NEW opt-in (default llama = unchanged): which fold map AWQ searches. dit adds the CLIP encoder
++        # norm groups (affine LayerNorm: weight and bias divided by s) and the DiT adaLN modulation groups
++        self.folds = str(params.get("folds", "llama"))
++        if self.folds not in FOLDS:
++            raise ValueError(f"gptq_awq: folds={self.folds!r}; choose from {FOLDS}")
+         self.subsample = {}                         # owner fqn -> [T, K] CPU token subsample
+         self.Hhat, self.Cxx = {}, {}                # calib=chip: sum x_hat x_hat^T, sum x x_hat^T
+         self.alpha_picks = {}                       # fold group -> {"weight": a, "cast": a}
+@@ -376,9 +391,13 @@ class GptqAwq(Algo):
+         norm_in, consumers, mlp_io = {}, {}, {}
+         first = {"on": True}
+         linears = {n: m for n, m in model.named_modules() if isinstance(m, nn.Linear)}
++        groups = self._norm_groups()
+         norms = {n: m for n, m in model.named_modules()
+-                 if n.rsplit(".", 1)[-1] in NORM_GROUPS and isinstance(getattr(m, "weight", None), torch.Tensor)
++                 if n.rsplit(".", 1)[-1] in groups and isinstance(getattr(m, "weight", None), torch.Tensor)
+                  and m.weight.dim() == 1}
++        # NEW (folds=dit): AdaLN blocks -> {block: {"ln": ..., "mod": ..., "in": {consumer: x}}} for the self-check
++        adaln = self._adaln_blocks(model) if self.folds == "dit" else {}
++        adaln_io = {}
+         handles = []
+ 
+         def lin_pre(mod, args, n):
+@@ -430,6 +449,22 @@ class GptqAwq(Algo):
+             handles.append(m.register_forward_hook(lambda mod, a, o, n=n: lin_out(mod, a, o, n)))
+         for n, m in norms.items():
+             handles.append(m.register_forward_hook(lambda mod, a, o, n=n: norm_hook(mod, a, o, n)))
++
++        def capture(key, what):
++            def hook(mod, a, o):
++                if first["on"] and key not in adaln_io.get(what[0], {}):
++                    t = a[0] if what[1] == "input" else o
++                    if torch.is_tensor(t):
++                        adaln_io.setdefault(what[0], {})[key] = t.detach().clone()
++            return hook
++
++        for blk, parts in adaln.items():
++            handles.append(parts["mod"].register_forward_hook(capture("mod", (blk, "output"))))
++            handles.append(parts["norm1"].register_forward_hook(capture("ln1", (blk, "output"))))
++            handles.append(parts["norm2"].register_forward_hook(capture("ln2", (blk, "output"))))
++            for g, (_, _, c) in ADALN_GROUPS.items():
++                handles.append(parts["cons"][g].register_forward_pre_hook(
++                    lambda mod, a, blk=blk, g=g: capture("in_" + g, (blk, "input"))(mod, a, None)))
+         try:
+             for i, b in enumerate(batches):
+                 seen.clear()
+@@ -448,8 +483,71 @@ class GptqAwq(Algo):
+         self.timing["calibration"] = time.time() - t_start
+         self.n_tok = n_tok
+         self._check_norms(model, norms, norm_in, consumers)
++        if adaln:
++            self._check_adaln(adaln, adaln_io)
+         return self._calib_summary()
+ 
++    def _norm_groups(self):
++        return {**NORM_GROUPS, **CLIP_NORM_GROUPS} if self.folds == "dit" else NORM_GROUPS
++
++    @staticmethod
++    def _adaln_blocks(model):
++        """NEW (folds=dit): every module with adaLN_modulation[-1] (Linear), norm1/norm2 (LayerNorm without
++        affine) and the ADALN_GROUPS consumers; {fqn: {"mod", "norm1", "norm2", "cons": {group: Linear}}}."""
++        out = {}
++        for n, m in model.named_modules():
++            mod = getattr(m, "adaLN_modulation", None)
++            if mod is None or not isinstance(mod, nn.Sequential) or not isinstance(mod[-1], nn.Linear):
++                continue
++            n1, n2 = getattr(m, "norm1", None), getattr(m, "norm2", None)
++            if not (isinstance(n1, nn.LayerNorm) and isinstance(n2, nn.LayerNorm)) or n1.elementwise_affine \
++                    or n2.elementwise_affine:
++                continue
++            sub = dict(m.named_modules())
++            cons = {g: sub.get(c) for g, (_, _, c) in ADALN_GROUPS.items()}
++            if all(isinstance(c, nn.Linear) for c in cons.values()):
++                out[n] = {"mod": mod[-1], "mod_name": f"{n}.adaLN_modulation.{len(mod) - 1}", "norm1": n1,
++                          "norm2": n2, "cons": cons}
++        return out
++
++    @torch.no_grad()
++    def _check_adaln(self, adaln, io):
++        """NEW (folds=dit): the consumer input must be LN(x) * (1 + scale) + shift with (shift, scale) the
++        group's adaLN chunks (verified on the first calibration batch), and folding 1/s into those rows must
++        reproduce input / s within FOLD_TOL (random s, the BF16 rounding of the folded rows included)."""
++        g0 = torch.Generator().manual_seed(0)
++        for blk, parts in adaln.items():
++            d = io.get(blk, {})
++            mod_out = d.get("mod")
++            for g, (i_sh, i_sc, cname) in ADALN_GROUPS.items():
++                key = f"{blk}.adaLN[{g}]"
++                ln, xin = d.get("ln1" if g == "msa" else "ln2"), d.get("in_" + g)
++                if mod_out is None or ln is None or xin is None:
++                    self.fold_checks[key] = {"ok": False, "reason": "no calibration capture"}
++                    continue
++                ch = mod_out.float().chunk(6, dim=-1)
++                ref = ln.float() * (1 + ch[i_sc].unsqueeze(1)) + ch[i_sh].unsqueeze(1)
++                tol = FOLD_TOL * float(xin.float().abs().max() + 1e-30)
++                if ref.shape != xin.shape or float((ref - xin.float()).abs().max()) > tol:
++                    self.fold_checks[key] = {"ok": False, "reason": "consumer input != LN(x) * (1 + scale) + shift"}
++                    continue
++                W, b = parts["mod"].weight, parts["mod"].bias
++                hid = W.shape[0] // 6
++                s = (torch.rand(hid, generator=g0) + 0.5).to(W.device)
++                Wf, bf = _fold_adaln(W.detach(), b.detach(), s, i_sh, i_sc)
++                # the folded chunks from the unfolded ones (exact algebra on the captured modulation output,
++                # plus the BF16 rounding of the folded parameters measured on the rows themselves)
++                sh_f = ch[i_sh] / s
++                sc_f = (1 + ch[i_sc]) / s - 1
++                got = ln.float() * (1 + sc_f.unsqueeze(1)) + sh_f.unsqueeze(1)
++                rows_ok = all(float(((Wf[r].float() - W[r].float() / s.unsqueeze(1)).abs().max())) <=
++                              FOLD_TOL * float((W[r].float() / s.unsqueeze(1)).abs().max() + 1e-30)
++                              for r in (slice(i_sh * hid, (i_sh + 1) * hid), slice(i_sc * hid, (i_sc + 1) * hid)))
++                ok = rows_ok and float((got - xin.float() / s).abs().max()) <= tol
++                self.fold_checks[key] = {"ok": ok, "producer": parts["mod_name"], "rows": False, "form": "adaln",
++                                         "chunks": [i_sh, i_sc], "consumers": [f"{blk}.{cname}"],
++                                         "reason": None if ok else "folded adaLN rows do not reproduce input / s"}
++
+     def _calib_summary(self):
+         under = sorted(n for n, t in getattr(self, "n_tok", {}).items() if t < self.H[n].shape[0])
+         return {"linears_with_hessian": len(self.H), "shared_inputs": len(self.owner),
+@@ -480,7 +578,7 @@ class GptqAwq(Algo):
+     def _check_norms(self, model, norms, norm_in, consumers):
+         for n, m in norms.items():
+             layer = n.rsplit(".", 1)[0]
+-            want = {f"{layer}.{c}" for c in NORM_GROUPS[n.rsplit(".", 1)[-1]]}
++            want = {f"{layer}.{c}" for c in self._norm_groups()[n.rsplit(".", 1)[-1]]}
+             got = consumers.get(n, set())
+             if not got:
+                 continue                              # feeds no Linear (e.g. Gemma 2 post-attention norm)
+@@ -501,9 +599,14 @@ class GptqAwq(Algo):
+         g = torch.Generator().manual_seed(0)
+         s = (torch.rand(m.weight.shape, generator=g) + 0.5).to(m.weight.device)
+         w0 = m.weight.detach().clone()
++        bias = getattr(m, "bias", None)
++        b0 = bias.detach().clone() if isinstance(bias, torch.Tensor) else None
+         try:
+-            for form in ("scale", "offset"):
+-                m.weight.copy_(_fold_norm_weight(w0, s, form))
++            # NEW: "affine" (LayerNorm with bias: out = n(x) * w + b) folds 1/s into both w and b
++            for form in (("scale", "offset") if b0 is None else ("affine",)):
++                m.weight.copy_(_fold_norm_weight(w0, s, "scale" if form == "affine" else form))
++                if form == "affine":
++                    bias.copy_((b0.float() / s).to(b0.dtype))
+                 y1 = m(x).float()
+                 ref = y.float() / s
+                 if float((y1 - ref).abs().max()) <= FOLD_TOL * float(ref.abs().max() + 1e-30):
+@@ -513,6 +616,8 @@ class GptqAwq(Algo):
+             return None
+         finally:
+             m.weight.copy_(w0)
++            if b0 is not None:
++                bias.copy_(b0)
+ 
+     # -- (d) AWQ folds ---------------------------------------------------------------------------
+     @torch.no_grad()
+@@ -554,6 +659,14 @@ class GptqAwq(Algo):
+                 prod.weight.copy_((prod.weight.float() / s.unsqueeze(1).to(prod.weight.device)).to(prod.weight.dtype))
+                 if getattr(prod, "bias", None) is not None:
+                     prod.bias.copy_((prod.bias.float() / s.to(prod.bias.device)).to(prod.bias.dtype))
++            elif chk["form"] == "adaln":                    # NEW (folds=dit)
++                hid = prod.weight.shape[0] // 6
++                Wf, bf = _fold_adaln(prod.weight.detach(), prod.bias.detach(), s, *chk["chunks"])
++                prod.weight.copy_(Wf)
++                prod.bias.copy_(bf)
++            elif chk["form"] == "affine":                   # NEW: LayerNorm weight and bias
++                prod.weight.copy_(_fold_norm_weight(prod.weight.detach(), s, "scale"))
++                prod.bias.copy_((prod.bias.float() / s.to(prod.bias.device)).to(prod.bias.dtype))
+             else:
+                 prod.weight.copy_(_fold_norm_weight(prod.weight.detach(), s, chk["form"]))
+             for c in cons:
+@@ -726,6 +839,19 @@ def _alive(table, k, x) -> bool:
+     return k in table and table[k][0]() is x
+ 
+ 
++def _fold_adaln(W, b, s, i_shift, i_scale):
++    """NEW (folds=dit): adaLN_modulation rows with 1/s folded into the shift and scale chunks of one group:
++    shift' = shift / s, (1 + scale') = (1 + scale) / s, i.e. W_rows / s, b_shift / s, b_scale / s + 1 / s - 1."""
++    hid = W.shape[0] // 6
++    s = s.to(W.device).float()
++    Wf, bf = W.clone(), b.clone()
++    for i, extra in ((i_shift, 0.0), (i_scale, 1.0)):
++        r = slice(i * hid, (i + 1) * hid)
++        Wf[r] = (W[r].float() / s.unsqueeze(1)).to(W.dtype)
++        bf[r] = (b[r].float() / s + (extra / s - extra)).to(b.dtype)
++    return Wf, bf
++
++
+ def _fold_norm_weight(w, s, form):
+     s = s.to(w.device)
+     if form == "scale":
