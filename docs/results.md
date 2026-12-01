@@ -21,7 +21,7 @@ Per task, 50 / task (t0 to t9):
 | step 2k | 34 | 31 | 41 | 30 | 28 | 22 | 39 | 13 | 33 | 28 |
 | step 30k BF16 | 45 | 48 | 50 | 47 | 46 | 48 | 49 | 45 | 50 | 48 |
 
-Chart: `figures/dit_spatial_before_after.png` (TRI zero-shot → step 2k → step 30k BF16 and FP8 RTN, paired, out of 50 per task; `dit/eval/plot_progress.py`).
+Chart: `figures/dit_spatial_before_after.png` (left: overall success per stage with 95% intervals; right: 30k BF16 vs FP8 RTN per task, paired; `dit/eval/plot_progress.py`).
 
 ## What was trained
 
